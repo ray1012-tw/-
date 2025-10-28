@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+tra_neighbors_multilayer.py
+==============================
+從交通部 PTX 下載台鐵資料，推導上下行鄰站關係。
+輸出：
+- JSON
+- Folium 互動地圖（含多圖層控制）
+"""
+
+import argparse
+import json
+import os
+import time
+import hmac
+import hashlib
+import base64
+import logging
+import requests
+import folium
+from typing import Dict, List, Optional, Tuple
+
+PTX_BASE = "https://ptx.transportdata.tw/MOTC"
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+log = logging.getLogger(__name__)
+
+# === 驗證 ===
+def _ptx_auth_headers(app_id: Optional[str], app_key: Optional[str]) -> Dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if not app_id or not app_key:
+        return headers
+    x_date = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime())
+    signing_str = f"x-date: {x_date}"
+    digest = hmac.new(app_key.encode("utf-8"), signing_str.encode("utf-8"), hashlib.sha1).digest()
+    signature = base64.b64encode(digest).decode()
+    headers.update({
+        "Authorization": f'hmac username="{app_id}", algorithm="hmac-sha1", headers="x-date", signature="{signature}"',
+        "x-date": x_date,
+    })
+    return headers
+
+def _http_get_json(url: str, timeout: int, app_id: Optional[str], app_key: Optional[str]) -> dict:
+    headers = _ptx_auth_headers(app_id, app_key)
+    r = requests.get(url, headers=headers, params={"format": "JSON"}, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+def fetch_ptx_data(timeout: int, app_id: Optional[str], app_key: Optional[str]):
+    log.info("🚆 下載台鐵資料中 ...")
+    stations = _http_get_json(f"{PTX_BASE}/v3/Rail/TRA/Station", timeout, app_id, app_key)
+    lines = _http_get_json(f"{PTX_BASE}/v3/Rail/TRA/StationOfLine", timeout, app_id, app_key)
+    log.info("✅ 下載完成")
+    return stations, lines
+
+# === 資料解析 ===
+def _index_stations(stations_json: dict) -> Dict[str, dict]:
+    items = stations_json.get("Stations") or []
+    return {str(s.get("StationID")): s for s in items if s.get("StationID")}
+
+def _station_display_names(s: dict):
+    n = s.get("StationName") or {}
+    zh = n.get("Zh_tw") or ""
+    en = n.get("En") or ""
+    return zh, en
+
+def _station_position(s: dict):
+    p = s.get("StationPosition") or {}
+    lat, lon = p.get("PositionLat"), p.get("PositionLon")
+    try:
+        return float(lat), float(lon)
+    except Exception:
+        return None, None
+
+def derive_neighbors(stations_json, sol_json, *, include_en, include_geo):
+    idx = _index_stations(stations_json)
+    lines_raw = sol_json.get("StationOfLines") or []
+
+    result_lines = []
+    for line in lines_raw:
+        line_id = line.get("LineID", "")
+        line_name = (line.get("LineName") or {}).get("Zh_tw", "")
+        seq_items = sorted(line.get("Stations", []), key=lambda x: int(x.get("Sequence") or 0))
+        ids = [str(i.get("StationID")) for i in seq_items if i.get("StationID")]
+
+        stations_out = []
+        for i, sid in enumerate(ids):
+            raw = idx.get(sid, {})
+            zh, en = _station_display_names(raw)
+            lat, lon = _station_position(raw) if include_geo else (None, None)
+            nbs = []
+            if i + 1 < len(ids):
+                next_zh, _ = _station_display_names(idx.get(ids[i + 1], {}))
+                nbs.append({"direction": "下行", "to": next_zh})
+            if i - 1 >= 0:
+                prev_zh, _ = _station_display_names(idx.get(ids[i - 1], {}))
+                nbs.append({"direction": "上行", "to": prev_zh})
+            stations_out.append({
+                "nameZh": zh,
+                "nameEn": en if include_en else None,
+                "lat": lat,
+                "lng": lon,
+                "neighbors": nbs,
+            })
+
+        result_lines.append({
+            "lineId": line_id,
+            "lineNameZh": line_name,
+            "stations": stations_out,
+        })
+
+    return {
+        "lines": result_lines,
+        "meta": {
+            "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "includeEn": include_en,
+            "includeGeo": include_geo,
+        },
+    }
+
+# === 輸出 ===
+def export_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    log.info(f"📁 JSON 已輸出：{path}")
+
+# === Folium 多圖層 ===
+LINE_COLORS = [
+    "#ff0000", "#0070c0", "#00b050", "#7030a0",
+    "#ffc000", "#ff6600", "#999999", "#00ffff",
+    "#ff0099", "#339966", "#9966ff"
+]
+
+def visualize_multilayer_map(data, output_path="TRA_MULTILAYER_MAP.html"):
+    m = folium.Map(location=[23.7, 120.9], zoom_start=7, tiles="CartoDB positron")
+
+    for idx, line in enumerate(data.get("lines", [])):
+        color = LINE_COLORS[idx % len(LINE_COLORS)]
+        line_name = line["lineNameZh"]
+        stations = [s for s in line["stations"] if s.get("lat") and s.get("lng")]
+        if not stations:
+            continue
+
+        group = folium.FeatureGroup(name=line_name, show=True)
+        coords = [(s["lat"], s["lng"]) for s in stations]
+        folium.PolyLine(coords, color=color, weight=3, opacity=0.8, tooltip=line_name).add_to(group)
+
+        for s in stations:
+            popup = f"<b>{s['nameZh']}</b>"
+            if s.get("nameEn"):
+                popup += f"<br>{s['nameEn']}"
+            folium.CircleMarker(
+                location=(s["lat"], s["lng"]),
+                radius=3,
+                color=color,
+                fill=True,
+                fill_color=color,
+                fill_opacity=0.9,
+                popup=popup,
+            ).add_to(group)
+
+        group.add_to(m)
+
+    folium.LayerControl(collapsed=False).add_to(m)
+    m.save(output_path)
+    log.info(f"🌏 多圖層地圖已輸出：{output_path}")
+
+# === 主程式 ===
+def main():
+    parser = argparse.ArgumentParser(description="台鐵鄰站關係 + Folium 多圖層地圖")
+    parser.add_argument("-o", "--output", default="tra_neighbors.json", help="JSON 輸出路徑")
+    parser.add_argument("--include-en", action="store_true", help="包含英文站名")
+    parser.add_argument("--include-geo", action="store_true", help="包含經緯度")
+    parser.add_argument("--timeout", type=int, default=20)
+    parser.add_argument("--app-id", default=os.getenv("PTX_APP_ID"))
+    parser.add_argument("--app-key", default=os.getenv("PTX_APP_KEY"))
+    args = parser.parse_args()
+
+    stations, lines = fetch_ptx_data(args.timeout, args.app_id, args.app_key)
+    data = derive_neighbors(stations, lines, include_en=args.include_en, include_geo=args.include_geo)
+    export_json(args.output, data)
+
+    if args.include_geo:
+        visualize_multilayer_map(data)
+    else:
+        log.warning("⚠️ 未加 --include-geo，無法產生地圖。")
+
+    log.info("🎉 全部完成！")
+
+if __name__ == "__main__":
+    main()
